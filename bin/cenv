@@ -4,7 +4,6 @@ set -eo pipefail
 CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
 SETTINGS_FILE="$CLAUDE_DIR/settings.json"
 PROFILES_FILE="$CLAUDE_DIR/profiles.json"
-APP_NAME="$(basename "$0")"
 
 CHOICE=""
 CHOICE_INDEX=-1
@@ -155,7 +154,7 @@ choose_from_array() {
 
 add_or_update_account() {
   printf '\n== 添加/更新账号订阅 ==\n'
-  local name token base_url
+  local name token base_url auth_var auth_label
 
   read -r -p "账号名称（例如 main / work）: " name
   if [[ -z "$name" ]]; then
@@ -163,7 +162,26 @@ add_or_update_account() {
     return
   fi
 
-  read -r -p "ANTHROPIC_AUTH_TOKEN: " token
+  echo "凭证类型："
+  echo "  1) ANTHROPIC_AUTH_TOKEN（默认）"
+  echo "  2) ANTHROPIC_API_KEY"
+  read -r -p "请选择 [1/2]: " auth_mode
+  case "$auth_mode" in
+    ""|1)
+      auth_var="ANTHROPIC_AUTH_TOKEN"
+      auth_label="ANTHROPIC_AUTH_TOKEN"
+      ;;
+    2)
+      auth_var="ANTHROPIC_API_KEY"
+      auth_label="ANTHROPIC_API_KEY"
+      ;;
+    *)
+      echo "❌ 无效选项。"
+      return
+      ;;
+  esac
+
+  read -r -p "${auth_label}: " token
   if [[ -z "$token" ]]; then
     echo "❌ Token 不能为空。"
     return
@@ -172,20 +190,22 @@ add_or_update_account() {
   read -r -p "ANTHROPIC_BASE_URL [https://api.anthropic.com]: " base_url
   base_url="${base_url:-https://api.anthropic.com}"
 
-  python3 - "$PROFILES_FILE" "$name" "$token" "$base_url" <<'PY'
+  python3 - "$PROFILES_FILE" "$name" "$auth_var" "$token" "$base_url" <<'PY'
 import json
 import sys
 
-profiles_path, name, token, base_url = sys.argv[1:5]
+profiles_path, name, auth_var, token, base_url = sys.argv[1:6]
 
 with open(profiles_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 
+env = {
+    auth_var: token,
+    "ANTHROPIC_BASE_URL": base_url,
+}
+
 data.setdefault("accounts", {})[name] = {
-    "env": {
-        "ANTHROPIC_AUTH_TOKEN": token,
-        "ANTHROPIC_BASE_URL": base_url,
-    }
+    "env": env
 }
 
 with open(profiles_path, "w", encoding="utf-8") as f:
@@ -193,7 +213,7 @@ with open(profiles_path, "w", encoding="utf-8") as f:
     f.write("\n")
 PY
 
-  echo "✅ 已保存账号：$name"
+  echo "✅ 已保存账号：$name (${auth_var})"
 }
 
 read_custom_env_pairs() {
@@ -344,6 +364,13 @@ for group in ("accounts", "providers"):
 for key in managed_keys:
     env.pop(key, None)
 
+for key in (
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_BASE_URL",
+):
+    env.pop(key, None)
+
 env.update(accounts[account_name].get("env", {}))
 
 active_provider = None
@@ -352,6 +379,47 @@ if provider_name and provider_name != "__NONE__":
         raise SystemExit(f"Provider 不存在: {provider_name}")
     env.update(providers[provider_name].get("env", {}))
     active_provider = provider_name
+
+
+def ensure_api_key_approved(api_key):
+    if not isinstance(api_key, str) or not api_key:
+        return
+
+    key_tail = api_key[-20:] if len(api_key) > 20 else api_key
+    claude_json_path = os.path.expanduser("~/.claude.json")
+
+    try:
+        if os.path.exists(claude_json_path):
+            with open(claude_json_path, "r", encoding="utf-8") as f:
+                claude_json = json.load(f)
+            if not isinstance(claude_json, dict):
+                claude_json = {}
+        else:
+            claude_json = {}
+    except Exception:
+        claude_json = {}
+
+    custom = claude_json.setdefault("customApiKeyResponses", {})
+    if not isinstance(custom, dict):
+        custom = {}
+        claude_json["customApiKeyResponses"] = custom
+
+    approved = custom.get("approved", [])
+    if not isinstance(approved, list):
+        approved = []
+
+    if key_tail not in approved:
+        approved.append(key_tail)
+        custom["approved"] = approved
+
+        tmp = f"{claude_json_path}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(claude_json, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, claude_json_path)
+
+
+ensure_api_key_approved(env.get("ANTHROPIC_API_KEY"))
 
 settings["env"] = env
 
@@ -585,16 +653,16 @@ PY
 }
 
 usage() {
-  cat <<EOF
+  cat <<'EOF'
 用法：
-  ${APP_NAME}                 # 快速切换（单次编号）
-  ${APP_NAME} switch          # 快速切换（单次编号）
-  ${APP_NAME} menu            # 打开完整管理菜单
-  ${APP_NAME} add-account     # 添加/更新账号
-  ${APP_NAME} add-provider    # 添加/更新 provider
-  ${APP_NAME} delete-account  # 删除账号
-  ${APP_NAME} delete-provider # 删除 provider
-  ${APP_NAME} current         # 查看当前状态
+  claude-env                 # 快速切换（单次编号）
+  claude-env switch          # 快速切换（单次编号）
+  claude-env menu            # 打开完整管理菜单
+  claude-env add-account     # 添加/更新账号
+  claude-env add-provider    # 添加/更新 provider
+  claude-env delete-account  # 删除账号
+  claude-env delete-provider # 删除 provider
+  claude-env current         # 查看当前状态
 EOF
 }
 
