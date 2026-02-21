@@ -1,0 +1,653 @@
+#!/usr/bin/env bash
+set -eo pipefail
+
+CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
+SETTINGS_FILE="$CLAUDE_DIR/settings.json"
+PROFILES_FILE="$CLAUDE_DIR/profiles.json"
+APP_NAME="$(basename "$0")"
+
+CHOICE=""
+CHOICE_INDEX=-1
+CUSTOM_ENV_PAIRS=()
+ITEMS=()
+
+require_python() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "❌ 需要 python3 才能运行该脚本。"
+    exit 1
+  fi
+}
+
+init_files() {
+  mkdir -p "$CLAUDE_DIR"
+  python3 - "$PROFILES_FILE" "$SETTINGS_FILE" <<'PY'
+import json
+import os
+import sys
+
+profiles_path, settings_path = sys.argv[1], sys.argv[2]
+
+profiles_default = {
+    "accounts": {},
+    "providers": {},
+    "active": {"account": None, "provider": None},
+}
+
+settings_default = {"env": {}}
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+
+
+def ensure_json(path, default):
+    if not os.path.exists(path):
+        write_json(path, default)
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            json.load(f)
+    except Exception:
+        broken_path = f"{path}.broken"
+        try:
+            os.replace(path, broken_path)
+        except Exception:
+            pass
+        write_json(path, default)
+
+
+ensure_json(profiles_path, profiles_default)
+ensure_json(settings_path, settings_default)
+PY
+}
+
+list_items() {
+  local section="$1"
+  python3 - "$PROFILES_FILE" "$section" <<'PY'
+import json
+import sys
+
+profiles_path, section = sys.argv[1], sys.argv[2]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+for name in data.get(section, {}).keys():
+    print(name)
+PY
+}
+
+load_section_items() {
+  local section="$1"
+  local output
+  output="$(list_items "$section")"
+  if [[ -z "$output" ]]; then
+    ITEMS=()
+  else
+    local IFS=$'\n'
+    ITEMS=($output)
+  fi
+}
+
+provider_label() {
+  local provider_name="$1"
+  python3 - "$PROFILES_FILE" "$provider_name" <<'PY'
+import json
+import sys
+
+profiles_path, provider_name = sys.argv[1], sys.argv[2]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+provider = data.get("providers", {}).get(provider_name, {})
+env = provider.get("env", {}) if isinstance(provider, dict) else {}
+
+parts = []
+model_provider = env.get("MODEL_PROVIDER")
+model_base_url = env.get("MODEL_BASE_URL")
+key_names = [k for k in env.keys() if any(word in k.upper() for word in ("KEY", "TOKEN", "SECRET"))]
+
+if isinstance(model_provider, str) and model_provider:
+    parts.append(model_provider)
+if isinstance(model_base_url, str) and model_base_url:
+    parts.append(model_base_url)
+if key_names:
+    parts.append("keys:" + ",".join(key_names))
+
+if parts:
+    print(f"{provider_name} ({' | '.join(parts)})")
+else:
+    print(provider_name)
+PY
+}
+
+choose_from_array() {
+  local title="$1"
+  shift
+  local options=("$@")
+
+  if ((${#options[@]} == 0)); then
+    CHOICE=""
+    CHOICE_INDEX=-1
+    return 1
+  fi
+
+  echo "$title"
+  local i
+  for i in "${!options[@]}"; do
+    printf "  %d) %s\n" "$((i + 1))" "${options[i]}"
+  done
+
+  while true; do
+    local idx
+    read -r -p "请输入编号: " idx
+    if [[ "$idx" =~ ^[0-9]+$ ]] && ((idx >= 1 && idx <= ${#options[@]})); then
+      CHOICE_INDEX=$((idx - 1))
+      CHOICE="${options[$CHOICE_INDEX]}"
+      return 0
+    fi
+    echo "编号无效，请重试。"
+  done
+}
+
+add_or_update_account() {
+  printf '\n== 添加/更新账号订阅 ==\n'
+  local name token base_url
+
+  read -r -p "账号名称（例如 main / work）: " name
+  if [[ -z "$name" ]]; then
+    echo "❌ 账号名称不能为空。"
+    return
+  fi
+
+  read -r -p "ANTHROPIC_AUTH_TOKEN: " token
+  if [[ -z "$token" ]]; then
+    echo "❌ Token 不能为空。"
+    return
+  fi
+
+  read -r -p "ANTHROPIC_BASE_URL [https://api.anthropic.com]: " base_url
+  base_url="${base_url:-https://api.anthropic.com}"
+
+  python3 - "$PROFILES_FILE" "$name" "$token" "$base_url" <<'PY'
+import json
+import sys
+
+profiles_path, name, token, base_url = sys.argv[1:5]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+data.setdefault("accounts", {})[name] = {
+    "env": {
+        "ANTHROPIC_AUTH_TOKEN": token,
+        "ANTHROPIC_BASE_URL": base_url,
+    }
+}
+
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+  echo "✅ 已保存账号：$name"
+}
+
+read_custom_env_pairs() {
+  CUSTOM_ENV_PAIRS=()
+
+  echo "逐行输入 KEY=VALUE，直接回车结束："
+  while true; do
+    local line
+    read -r line
+    [[ -z "$line" ]] && break
+
+    if [[ "$line" != *=* ]]; then
+      echo "⚠️ 格式不正确，必须是 KEY=VALUE。"
+      continue
+    fi
+    CUSTOM_ENV_PAIRS+=("$line")
+  done
+}
+
+add_or_update_provider() {
+  printf '\n== 添加/更新 Model Provider ==\n'
+  local name
+  read -r -p "Provider 名称（例如 openai / openrouter）: " name
+  if [[ -z "$name" ]]; then
+    echo "❌ Provider 名称不能为空。"
+    return
+  fi
+
+  local mode
+  echo "选择添加方式："
+  echo "  1) 快速模板"
+  echo "  2) 自定义 KEY=VALUE"
+  read -r -p "请选择 [1/2]: " mode
+
+  local env_pairs=()
+  case "$mode" in
+    1)
+      local model_provider api_key base_url model_name
+      read -r -p "MODEL_PROVIDER（例如 openai/openrouter/anthropic）: " model_provider
+      read -r -p "API Key 变量名 [MODEL_API_KEY]: " key_name
+      key_name="${key_name:-MODEL_API_KEY}"
+      read -r -p "API Key 值: " api_key
+      if [[ -z "$api_key" ]]; then
+        echo "❌ API Key 不能为空。"
+        return
+      fi
+      read -r -p "Base URL（可空）: " base_url
+      read -r -p "默认模型名（可空）: " model_name
+
+      [[ -n "$model_provider" ]] && env_pairs+=("MODEL_PROVIDER=$model_provider")
+      env_pairs+=("$key_name=$api_key")
+      [[ -n "$base_url" ]] && env_pairs+=("MODEL_BASE_URL=$base_url")
+      [[ -n "$model_name" ]] && env_pairs+=("MODEL_NAME=$model_name")
+      ;;
+    2)
+      read_custom_env_pairs
+      env_pairs=("${CUSTOM_ENV_PAIRS[@]}")
+      ;;
+    *)
+      echo "❌ 无效选项。"
+      return
+      ;;
+  esac
+
+  if ((${#env_pairs[@]} == 0)); then
+    echo "❌ 没有可保存的环境变量。"
+    return
+  fi
+
+  python3 - "$PROFILES_FILE" "$name" "${env_pairs[@]}" <<'PY'
+import json
+import sys
+
+profiles_path = sys.argv[1]
+name = sys.argv[2]
+pairs = sys.argv[3:]
+
+env = {}
+for item in pairs:
+    if "=" not in item:
+        continue
+    key, value = item.split("=", 1)
+    key = key.strip()
+    if not key:
+        continue
+    env[key] = value
+
+if not env:
+    print("EMPTY")
+    raise SystemExit(2)
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+data.setdefault("providers", {})[name] = {"env": env}
+
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+  echo "✅ 已保存 Provider：$name"
+}
+
+apply_selection() {
+  local account="$1"
+  local provider="$2"
+
+  python3 - "$PROFILES_FILE" "$SETTINGS_FILE" "$account" "$provider" <<'PY'
+import json
+import os
+import shutil
+import sys
+
+profiles_path, settings_path, account_name, provider_name = sys.argv[1:5]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    profiles = json.load(f)
+
+accounts = profiles.get("accounts", {})
+providers = profiles.get("providers", {})
+
+if account_name not in accounts:
+    raise SystemExit(f"账号不存在: {account_name}")
+
+if os.path.exists(settings_path):
+    try:
+        with open(settings_path, "r", encoding="utf-8") as f:
+            settings = json.load(f)
+    except Exception:
+        settings = {"env": {}}
+else:
+    settings = {"env": {}}
+
+if not isinstance(settings, dict):
+    settings = {"env": {}}
+
+env = settings.get("env", {})
+if not isinstance(env, dict):
+    env = {}
+
+managed_keys = set()
+for group in ("accounts", "providers"):
+    for item in profiles.get(group, {}).values():
+        for key in item.get("env", {}).keys():
+            managed_keys.add(key)
+
+for key in managed_keys:
+    env.pop(key, None)
+
+env.update(accounts[account_name].get("env", {}))
+
+active_provider = None
+if provider_name and provider_name != "__NONE__":
+    if provider_name not in providers:
+        raise SystemExit(f"Provider 不存在: {provider_name}")
+    env.update(providers[provider_name].get("env", {}))
+    active_provider = provider_name
+
+settings["env"] = env
+
+tmp_path = f"{settings_path}.tmp"
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(settings, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+
+if os.path.exists(settings_path):
+    try:
+        shutil.copy2(settings_path, f"{settings_path}.bak")
+    except Exception:
+        pass
+
+os.replace(tmp_path, settings_path)
+
+profiles.setdefault("active", {})["account"] = account_name
+profiles["active"]["provider"] = active_provider
+
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(profiles, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+}
+
+switch_env() {
+  printf '\n== 快速切换 ==\n'
+
+  load_section_items "accounts"
+  local accounts=("${ITEMS[@]}")
+  if ((${#accounts[@]} == 0)); then
+    echo "⚠️ 还没有账号，请先添加账号订阅。"
+    add_or_update_account
+    load_section_items "accounts"
+    accounts=("${ITEMS[@]}")
+    if ((${#accounts[@]} == 0)); then
+      echo "❌ 仍未检测到账号，取消切换。"
+      return
+    fi
+  fi
+
+  load_section_items "providers"
+  local providers=("${ITEMS[@]}")
+
+  local provider_labels=()
+  if ((${#providers[@]} > 0)); then
+    local provider
+    for provider in "${providers[@]}"; do
+      provider_labels+=("$(provider_label "$provider")")
+    done
+  fi
+
+  local target_labels=()
+  local target_accounts=()
+  local target_providers=()
+
+  local account i
+  for account in "${accounts[@]}"; do
+    target_labels+=("${account} | 仅 Claude 官方")
+    target_accounts+=("${account}")
+    target_providers+=("__NONE__")
+
+    if ((${#providers[@]} > 0)); then
+      for i in "${!providers[@]}"; do
+        target_labels+=("${account} | ${provider_labels[$i]}")
+        target_accounts+=("${account}")
+        target_providers+=("${providers[$i]}")
+      done
+    fi
+  done
+
+  echo "请选择目标环境（输入一次编号即可切换）："
+  for i in "${!target_labels[@]}"; do
+    printf "  %d) %s\n" "$((i + 1))" "${target_labels[$i]}"
+  done
+  echo "  0) 进入管理菜单"
+
+  while true; do
+    local idx
+    read -r -p "请输入编号: " idx
+    if [[ "$idx" == "0" ]]; then
+      menu
+      return
+    fi
+    if [[ "$idx" =~ ^[0-9]+$ ]] && ((idx >= 1 && idx <= ${#target_labels[@]})); then
+      CHOICE_INDEX=$((idx - 1))
+      break
+    fi
+    echo "编号无效，请重试。"
+  done
+
+  local selected_account="${target_accounts[$CHOICE_INDEX]}"
+  local selected_provider="${target_providers[$CHOICE_INDEX]}"
+
+  if [[ -z "$selected_account" ]]; then
+    echo "❌ 未选择有效账号，取消切换。"
+    return
+  fi
+
+  apply_selection "$selected_account" "$selected_provider"
+
+  if [[ "$selected_provider" == "__NONE__" ]]; then
+    echo "✅ 已切换到账号：${selected_account}"
+  else
+    echo "✅ 已切换到账号：${selected_account}，Provider：${selected_provider}"
+  fi
+  echo "📄 已写入：${SETTINGS_FILE}"
+}
+
+delete_account() {
+  load_section_items "accounts"
+  local accounts=("${ITEMS[@]}")
+  if ((${#accounts[@]} == 0)); then
+    echo "⚠️ 没有可删除的账号。"
+    return
+  fi
+
+  choose_from_array "请选择要删除的账号：" "${accounts[@]}"
+  local name="$CHOICE"
+
+  python3 - "$PROFILES_FILE" "$name" <<'PY'
+import json
+import sys
+
+profiles_path, name = sys.argv[1], sys.argv[2]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+data.get("accounts", {}).pop(name, None)
+
+active = data.setdefault("active", {"account": None, "provider": None})
+if active.get("account") == name:
+    active["account"] = None
+
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+  echo "🗑️ 已删除账号：$name"
+}
+
+delete_provider() {
+  load_section_items "providers"
+  local providers=("${ITEMS[@]}")
+  if ((${#providers[@]} == 0)); then
+    echo "⚠️ 没有可删除的 Provider。"
+    return
+  fi
+
+  choose_from_array "请选择要删除的 Provider：" "${providers[@]}"
+  local name="$CHOICE"
+
+  python3 - "$PROFILES_FILE" "$name" <<'PY'
+import json
+import sys
+
+profiles_path, name = sys.argv[1], sys.argv[2]
+
+with open(profiles_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+data.get("providers", {}).pop(name, None)
+
+active = data.setdefault("active", {"account": None, "provider": None})
+if active.get("provider") == name:
+    active["provider"] = None
+
+with open(profiles_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, ensure_ascii=False, indent=2)
+    f.write("\n")
+PY
+
+  echo "🗑️ 已删除 Provider：$name"
+}
+
+show_current() {
+  python3 - "$PROFILES_FILE" "$SETTINGS_FILE" <<'PY'
+import json
+import os
+import sys
+
+profiles_path, settings_path = sys.argv[1], sys.argv[2]
+
+
+def safe_load(path, default):
+    if not os.path.exists(path):
+        return default
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+def mask_value(key, value):
+    if not isinstance(value, str):
+        return value
+    danger_words = ("TOKEN", "KEY", "SECRET", "PASSWORD")
+    if any(word in key.upper() for word in danger_words):
+        if len(value) <= 8:
+            return "*" * len(value)
+        return value[:4] + "..." + value[-4:]
+    return value
+
+
+profiles = safe_load(profiles_path, {})
+settings = safe_load(settings_path, {"env": {}})
+
+active = profiles.get("active", {})
+account = active.get("account")
+provider = active.get("provider")
+
+print("\n== 当前状态 ==")
+print(f"账号: {account or '未设置'}")
+print(f"Provider: {provider or '未设置'}")
+
+env = settings.get("env", {}) if isinstance(settings, dict) else {}
+if not isinstance(env, dict):
+    env = {}
+
+if not env:
+    print("settings.env: 空")
+    raise SystemExit(0)
+
+print("settings.env:")
+for key in sorted(env.keys()):
+    print(f"  {key}={mask_value(key, env[key])}")
+PY
+}
+
+usage() {
+  cat <<EOF
+用法：
+  ${APP_NAME}                 # 快速切换（单次编号）
+  ${APP_NAME} switch          # 快速切换（单次编号）
+  ${APP_NAME} menu            # 打开完整管理菜单
+  ${APP_NAME} add-account     # 添加/更新账号
+  ${APP_NAME} add-provider    # 添加/更新 provider
+  ${APP_NAME} delete-account  # 删除账号
+  ${APP_NAME} delete-provider # 删除 provider
+  ${APP_NAME} current         # 查看当前状态
+EOF
+}
+
+menu() {
+  while true; do
+    cat <<'EOF'
+
+================ Claude Env Switch ================
+1) 快速切换（单次编号）
+2) 添加/更新账号订阅
+3) 添加/更新 Model Provider
+4) 删除账号
+5) 删除 Provider
+6) 查看当前状态
+0) 退出
+===================================================
+EOF
+
+    local action
+    read -r -p "请选择: " action
+    case "$action" in
+      1) switch_env ;;
+      2) add_or_update_account ;;
+      3) add_or_update_provider ;;
+      4) delete_account ;;
+      5) delete_provider ;;
+      6) show_current ;;
+      0) exit 0 ;;
+      *) echo "❌ 无效选项，请重试。" ;;
+    esac
+  done
+}
+
+main() {
+  require_python
+  init_files
+
+  local cmd="${1:-switch}"
+  case "$cmd" in
+    menu) menu ;;
+    switch) switch_env ;;
+    add-account) add_or_update_account ;;
+    add-provider) add_or_update_provider ;;
+    delete-account) delete_account ;;
+    delete-provider) delete_provider ;;
+    current) show_current ;;
+    -h|--help|help) usage ;;
+    *)
+      echo "❌ 未知命令：$cmd"
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"
